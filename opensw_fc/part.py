@@ -5,6 +5,9 @@ the reader's direct writer and read back by FreeCAD's own importer. The
 sketches go in one folder, each labelled with the feature that absorbs it:
 SolidWorks features are not replayed, so the FeatureManager tree itself
 would only be a list of empty folders, and is not rebuilt.
+
+A Parasolid transmit saved on its own (``.x_t``, ``.x_b``) is read the same
+way: it is those bodies and nothing else, so it has no sketches.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import Part
 import FreeCAD
 
 from . import sketches
-from .importer import group, insert_step, say, warn
+from .importer import group, insert_step, listed, say, warn
 
 #: How far SolidWorks truncates a name in a STEP header; the reader's writer
 #: does the same (``MAX_EXPORT_NAME_LENGTH`` in ``tools/convert.py``).
@@ -22,22 +25,46 @@ MAX_NAME = 40
 
 
 def write_step(path, target) -> str:
-    """Write the part at *path* as STEP at *target*; say what went in."""
+    """Write the part or transmit at *path* as STEP at *target*; say what
+    went in, and warn of what did not."""
     from .sldprt.load import load_model
     from .sldprt.step import write_step as write
 
     model = load_model(path)
     report = write(model, target, name=target.stem[:MAX_NAME])
-    told = f"{report.bodies} bodies, {report.faces} faces"
+    losses(path.name, report)
+    others = [c for c in model.configurations if c != model.configuration]
+    if others:
+        read = f'"{model.configuration}"' if model.configuration else "one"
+        warn(f"{path.name}: {len(model.configurations)} configurations, only {read} read — "
+             f"not read: {listed(others)}")
+    told = f"{report.bodies} solid bodies"
+    if report.sheets:
+        told += f", {report.sheets} surface bodies"
+    return f"{told}, {report.faces} faces"
+
+
+def incomplete(report) -> bool:
+    """Does the STEP of a part lack some of its bodies?"""
+    return bool(report.skipped_bodies or report.partition_sheets or report.faceless_bodies)
+
+
+def losses(name: str, report) -> None:
+    """Warn of the bodies of the part *name* that its STEP does not hold."""
     if report.skipped_bodies:
-        told += f", {report.skipped_bodies} bodies left out"
+        text = f"{name}: {report.skipped_bodies} body(ies) missing, not converted"
         which = report.dropped_bodies()
         if which:
-            told += f" ({which})"
+            text += f": {which}"
         why = report.refusals()
         if why:
-            told += f" — {why}"
-    return told
+            text += f" — {why}"
+        warn(text)
+    if report.partition_sheets:
+        warn(f"{name}: {report.partition_sheets} surface or wire body(ies) missing — "
+             "next to a solid, only the solids are imported")
+    if report.faceless_bodies:
+        warn(f"{name}: {report.faceless_bodies} body(ies) without faces missing")
 
 
 def split(doc, imported) -> list:
@@ -110,6 +137,7 @@ def load(path, doc) -> None:
         if not bodies:
             raise
         return
+    sketches.report_unread(path.name, reading)
     made = sketches.build(doc, reading)
     if made:
         folder = group(doc, "Sketches")
@@ -117,3 +145,10 @@ def load(path, doc) -> None:
             for obj in objects:
                 folder.addObject(obj)
     say(f"{len(made)} sketches ({sum(e['3d'] for e in reading.sketches)} in 3D)")
+
+
+def load_transmit(path, doc) -> None:
+    """A Parasolid transmit: its bodies. With no geometry there is nothing
+    else to show, so a failure is the import's."""
+    bodies = insert_step(lambda target: write_step(path, target), path.stem, doc)
+    split(doc, bodies)
